@@ -1,0 +1,346 @@
+# OpenObserve Docker Compose
+# =========================
+#
+# Usage:
+#   Standalone (single node, local storage):
+#     docker compose up -d
+#
+#   HA mode (with NATS + PostgreSQL):
+#     docker compose --profile ha up -d
+#
+#   Build from source instead of using pre-built image:
+#     docker compose --profile build up -d --build
+#
+#   HA + Build from source:
+#     docker compose --profile ha --profile build up -d --build
+#
+# Ports:
+#   - 5080: HTTP API + Web UI
+#   - 5081: gRPC (inter-node + OTLP)
+#
+# Default credentials:
+#   Email:    root@example.com
+#   Password: Complexpass#123
+
+x-openobserve-common: &openobserve-common
+  image: public.ecr.aws/zinclabs/openobserve:latest
+  restart: unless-stopped
+  environment: &openobserve-env
+    ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL:-admin@example.com}
+    ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD:-admin#123}
+    RUST_LOG: ${RUST_LOG:-info}
+    ZO_TELEMETRY_ENABLED: ${ZO_TELEMETRY_ENABLED:-true}
+
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Standalone mode (default) — single node, local disk storage, SQLite metadata
+  # ---------------------------------------------------------------------------
+  openobserve:
+    <<: *openobserve-common
+    container_name: openobserve
+    profiles: [ "", "standalone" ]
+    environment:
+      <<: *openobserve-env
+      ZO_LOCAL_MODE: "true"
+      ZO_LOCAL_MODE_STORAGE: disk
+      ZO_DATA_DIR: /data
+    ports:
+      - "${ZO_HTTP_PORT:-5080}:5080"
+      - "${ZO_GRPC_PORT:-5081}:5081"
+    volumes:
+      - openobserve-data:/data
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5080/healthz" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # Build from source — uses the multi-stage Dockerfile from deploy/build/
+  # ---------------------------------------------------------------------------
+  openobserve-build:
+    container_name: openobserve-build
+    build:
+      context: .
+      dockerfile: deploy/build/Dockerfile
+    profiles: [ "build" ]
+    restart: unless-stopped
+    environment:
+      <<: *openobserve-env
+      ZO_LOCAL_MODE: "true"
+      ZO_LOCAL_MODE_STORAGE: disk
+      ZO_DATA_DIR: /data
+    ports:
+      - "${ZO_HTTP_PORT:-5080}:5080"
+      - "${ZO_GRPC_PORT:-5081}:5081"
+    volumes:
+      - openobserve-data:/data
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5080/healthz" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # HA mode — NATS for cluster coordination, PostgreSQL for metadata
+  # ---------------------------------------------------------------------------
+  nats:
+    image: nats:latest
+    container_name: openobserve-nats
+    profiles: [ "ha" ]
+    restart: unless-stopped
+    command: [ "-js", "-sd", "/data" ]
+    ports:
+      - "4222:4222" # Client connections
+      - "8222:8222" # HTTP monitoring
+    volumes:
+      - nats-data:/data
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://localhost:8222/healthz || exit 1" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: openobserve-postgres
+    profiles: [ "ha" ]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-openobserve}
+      POSTGRES_USER: ${POSTGRES_USER:-openobserve}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openobserve-secret}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-openobserve} -d ${POSTGRES_DB:-openobserve}" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # HA Ingester node
+  openobserve-ingester:
+    <<: *openobserve-common
+    container_name: openobserve-ingester
+    profiles: [ "ha" ]
+    environment:
+      <<: *openobserve-env
+      ZO_LOCAL_MODE: "false"
+      ZO_NODE_ROLE: ingester
+      ZO_CLUSTER_COORDINATOR: nats
+      ZO_NATS_ADDR: nats://nats:4222
+      ZO_META_STORE: postgres
+      ZO_META_POSTGRES_DSN: "postgres://${POSTGRES_USER:-openobserve}:${POSTGRES_PASSWORD:-openobserve-secret}@postgres:5432/${POSTGRES_DB:-openobserve}"
+      ZO_DATA_DIR: /data
+      # S3-compatible object storage (configure via .env)
+      ZO_S3_SERVER_URL: ${ZO_S3_SERVER_URL:-http://minio:9000}
+      ZO_S3_ACCESS_KEY: ${ZO_S3_ACCESS_KEY:-minioadmin}
+      ZO_S3_SECRET_KEY: ${ZO_S3_SECRET_KEY:-minioadmin}
+      ZO_S3_BUCKET_NAME: ${ZO_S3_BUCKET_NAME:-openobserve}
+      ZO_S3_REGION_NAME: ${ZO_S3_REGION_NAME:-us-east-1}
+    ports:
+      - "5082:5080"
+      - "5083:5081"
+    volumes:
+      - ingester-data:/data
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5080/healthz" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # HA Querier node
+  openobserve-querier:
+    <<: *openobserve-common
+    container_name: openobserve-querier
+    profiles: [ "ha" ]
+    environment:
+      <<: *openobserve-env
+      ZO_LOCAL_MODE: "false"
+      ZO_NODE_ROLE: querier
+      ZO_CLUSTER_COORDINATOR: nats
+      ZO_NATS_ADDR: nats://nats:4222
+      ZO_META_STORE: postgres
+      ZO_META_POSTGRES_DSN: "postgres://${POSTGRES_USER:-openobserve}:${POSTGRES_PASSWORD:-openobserve-secret}@postgres:5432/${POSTGRES_DB:-openobserve}"
+      ZO_DATA_DIR: /data
+      ZO_S3_SERVER_URL: ${ZO_S3_SERVER_URL:-http://minio:9000}
+      ZO_S3_ACCESS_KEY: ${ZO_S3_ACCESS_KEY:-minioadmin}
+      ZO_S3_SECRET_KEY: ${ZO_S3_SECRET_KEY:-minioadmin}
+      ZO_S3_BUCKET_NAME: ${ZO_S3_BUCKET_NAME:-openobserve}
+      ZO_S3_REGION_NAME: ${ZO_S3_REGION_NAME:-us-east-1}
+    ports:
+      - "5084:5080"
+      - "5085:5081"
+    volumes:
+      - querier-data:/data
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5080/healthz" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # HA Router node — load balances gRPC ingestion to ingesters
+  openobserve-router:
+    <<: *openobserve-common
+    container_name: openobserve-router
+    profiles: [ "ha" ]
+    environment:
+      <<: *openobserve-env
+      ZO_LOCAL_MODE: "false"
+      ZO_NODE_ROLE: router
+      ZO_CLUSTER_COORDINATOR: nats
+      ZO_NATS_ADDR: nats://nats:4222
+      ZO_META_STORE: postgres
+      ZO_META_POSTGRES_DSN: "postgres://${POSTGRES_USER:-openobserve}:${POSTGRES_PASSWORD:-openobserve-secret}@postgres:5432/${POSTGRES_DB:-openobserve}"
+      ZO_DATA_DIR: /data
+    ports:
+      - "5086:5080"
+      - "5087:5081"
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5080/healthz" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # HA Compactor node — merges small Parquet files, applies retention
+  openobserve-compactor:
+    <<: *openobserve-common
+    container_name: openobserve-compactor
+    profiles: [ "ha" ]
+    environment:
+      <<: *openobserve-env
+      ZO_LOCAL_MODE: "false"
+      ZO_NODE_ROLE: compactor
+      ZO_CLUSTER_COORDINATOR: nats
+      ZO_NATS_ADDR: nats://nats:4222
+      ZO_META_STORE: postgres
+      ZO_META_POSTGRES_DSN: "postgres://${POSTGRES_USER:-openobserve}:${POSTGRES_PASSWORD:-openobserve-secret}@postgres:5432/${POSTGRES_DB:-openobserve}"
+      ZO_DATA_DIR: /data
+      ZO_S3_SERVER_URL: ${ZO_S3_SERVER_URL:-http://minio:9000}
+      ZO_S3_ACCESS_KEY: ${ZO_S3_ACCESS_KEY:-minioadmin}
+      ZO_S3_SECRET_KEY: ${ZO_S3_SECRET_KEY:-minioadmin}
+      ZO_S3_BUCKET_NAME: ${ZO_S3_BUCKET_NAME:-openobserve}
+      ZO_S3_REGION_NAME: ${ZO_S3_REGION_NAME:-us-east-1}
+    volumes:
+      - compactor-data:/data
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5080/healthz" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # HA Alert Manager node — runs alert evaluation and incident management
+  openobserve-alert-manager:
+    <<: *openobserve-common
+    container_name: openobserve-alert-manager
+    profiles: [ "ha" ]
+    environment:
+      <<: *openobserve-env
+      ZO_LOCAL_MODE: "false"
+      ZO_NODE_ROLE: alert_manager
+      ZO_CLUSTER_COORDINATOR: nats
+      ZO_NATS_ADDR: nats://nats:4222
+      ZO_META_STORE: postgres
+      ZO_META_POSTGRES_DSN: "postgres://${POSTGRES_USER:-openobserve}:${POSTGRES_PASSWORD:-openobserve-secret}@postgres:5432/${POSTGRES_DB:-openobserve}"
+      ZO_DATA_DIR: /data
+      ZO_S3_SERVER_URL: ${ZO_S3_SERVER_URL:-http://minio:9000}
+      ZO_S3_ACCESS_KEY: ${ZO_S3_ACCESS_KEY:-minioadmin}
+      ZO_S3_SECRET_KEY: ${ZO_S3_SECRET_KEY:-minioadmin}
+      ZO_S3_BUCKET_NAME: ${ZO_S3_BUCKET_NAME:-openobserve}
+      ZO_S3_REGION_NAME: ${ZO_S3_REGION_NAME:-us-east-1}
+    volumes:
+      - alert-manager-data:/data
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5080/healthz" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # MinIO — S3-compatible object storage for HA mode (optional, for local dev)
+  minio:
+    image: minio/minio:latest
+    container_name: openobserve-minio
+    profiles: [ "ha" ]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${ZO_S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${ZO_S3_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000" # S3 API
+      - "9001:9001" # MinIO Console
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: [ "CMD", "mc", "ready", "local" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Create the default bucket in MinIO on startup
+  minio-init:
+    image: minio/mc:latest
+    container_name: openobserve-minio-init
+    profiles: [ "ha" ]
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c " mc alias set myminio http://minio:9000 ${ZO_S3_ACCESS_KEY:-minioadmin} ${ZO_S3_SECRET_KEY:-minioadmin}; mc mb myminio/${ZO_S3_BUCKET_NAME:-openobserve} --ignore-existing; echo 'Bucket created successfully'; exit 0; "
+
+volumes:
+  openobserve-data:
+    driver: local
+  nats-data:
+    driver: local
+  postgres-data:
+    driver: local
+  minio-data:
+    driver: local
+  ingester-data:
+    driver: local
+  querier-data:
+    driver: local
+  compactor-data:
+    driver: local
+  alert-manager-data:
+    driver: local

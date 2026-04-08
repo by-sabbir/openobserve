@@ -1,0 +1,58 @@
+# Build artifacts
+target/
+web/dist/
+web/node_modules/
+web/test-results/
+web/coverage/
+
+# Git
+.git/
+.github/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+docker-compose.yml
+.dockerignore
+
+# CI/CD
+deploy/build/buildspec*.yml
+
+# Documentation & screenshots
+screenshots/
+*.md
+!README.md
+
+# Tests (not needed in build)
+tests/
+
+# Dev tools
+.claude/
+.cargo/
+.devcontainer/
+coverage.sh
+clippy.toml
+deny.toml
+rustfmt.toml
+Cross.toml
+
+# SBOMs (large files)
+openobserve.cdx.xml
+web/sbom.json
+src/config/config.cdx.xml
+src/infra/infra.cdx.xml
+src/ingester/ingester.cdx.xml
+src/proto/proto.cdx.xml
+src/wal/wal.cdx.xml
+
+# Lock files keep for reproducible builds
+# Cargo.lock — keep
+# web/package-lock.json — keep
